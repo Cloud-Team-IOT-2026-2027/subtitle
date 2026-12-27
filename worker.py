@@ -17,22 +17,27 @@ on la réutilise pour ne pas refaire la détection de langue.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
 
 import numpy as np
 from faster_whisper import WhisperModel, decode_audio
+from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-# "base" : bon compromis vitesse / énergie. "small" : nettement meilleur en
-# japonais, chinois, coréen... mais environ 3x plus lent.
-MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
+# "small" comprend les paroles sur fond de musique et les langues comme le
+# japonais ; "base" est plus rapide et économe mais se trompe beaucoup plus.
+MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
 MODEL_DIR = os.getenv("MODEL_DIR", "models")  # /models dans Docker
 DATA_DIR = os.getenv("DATA_DIR", "/data")
 # "transcribe" : sous-titres dans la langue parlée
 # "translate"  : sous-titres traduits en anglais (seule traduction que whisper sait faire)
 TASK = os.getenv("SUBTITLE_TASK", "transcribe")
-BEAM_SIZE = int(os.getenv("BEAM_SIZE", "1"))  # 1 = rapide/économe ; 5 = un peu plus précis
+BEAM_SIZE = int(os.getenv("BEAM_SIZE", "5"))  # 1 = rapide/économe ; 5 = plus précis
+# "true" : ne transcrit que ce que le détecteur de voix (VAD) reconnaît. Plus
+# rapide, mais supprime les paroles couvertes par de la musique ou des bruitages.
+VAD_FILTER = os.getenv("VAD_FILTER", "false").lower() == "true"
 SAMPLE_RATE = 16000
 
 # Lisibilité des sous-titres
@@ -71,6 +76,29 @@ def load_audio(video_path: str):
     except Exception:
         return None
     return audio if audio.size > 1000 else None
+
+
+def has_speech(audio) -> bool:
+    """Y a-t-il au moins un peu de voix ? Seuil bas : dans le doute, on transcrit."""
+    return bool(get_speech_timestamps(audio, VadOptions(threshold=0.2)))
+
+
+# ------------------------------------------------- phrases inventées
+# Whisper invente parfois du texte dans les silences : génériques de
+# sous-titrage appris pendant son entraînement, ou simples "...".
+CREDITS = re.compile(r"amara\.org|sous-titr\w+ (réalisé|fait|par )|subtitl\w+ by ", re.I)
+
+
+def drop_hallucinations(segments):
+    for seg in segments:
+        text = seg.text.strip()
+        invented = (not re.search(r"\w", text)     # que de la ponctuation
+                    or CREDITS.search(text)
+                    or seg.avg_logprob < -1.0)      # whisper n'y croit pas lui-même
+        if invented:
+            print(f"  [{seg.start:7.1f}s] ignoré : {text}", flush=True)
+        else:
+            yield seg
 
 
 # ---------------------------------------------------------- découpage
@@ -136,17 +164,21 @@ def make_subtitles(video_path: str, lang=None) -> dict:
         return {"cues": [], "lang": lang, "reason": "pas de piste audio",
                 "seconds": round(time.time() - start, 2)}
 
+    if not has_speech(audio):
+        return {"cues": [], "lang": lang, "reason": "aucune parole détectée",
+                "seconds": round(time.time() - start, 2)}
+
     segments, info = model.transcribe(
         audio,
         language=lang,                     # None -> whisper détecte lui-même
         task=TASK,
         beam_size=BEAM_SIZE,
-        vad_filter=True,                   # ignore silences et musique
+        vad_filter=VAD_FILTER,
         word_timestamps=True,              # pour découper proprement
         condition_on_previous_text=False,  # évite les phrases répétées en boucle
         hallucination_silence_threshold=2.0,
     )
-    cues = build_cues(segments, info.language)  # la transcription a lieu ici
+    cues = build_cues(drop_hallucinations(segments), info.language)  # la transcription a lieu ici
     return {
         "cues": cues,
         "lang": info.language,
